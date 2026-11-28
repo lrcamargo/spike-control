@@ -1,0 +1,81 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SPIKE Control v3</title><style>body{font:16px system-ui;background:#101b30;color:#fff;max-width:780px;margin:auto;padding:16px}section{background:#1c2b45;border-radius:14px;padding:16px;margin:12px 0}button,select{font:inherit;padding:12px;border:0;border-radius:9px;margin:4px}button{background:#ffd34f;color:#101b30;font-weight:bold;touch-action:none}button:disabled{opacity:.4}label{display:inline-block;margin:8px}input[type=range]{width:100%}.controls{display:flex;align-items:center;justify-content:space-around;gap:12px;flex-wrap:wrap}#pad{width:210px;height:210px;border-radius:50%;background:#344968;position:relative;touch-action:none;user-select:none}#knob{position:absolute;width:64px;height:64px;background:#ffd34f;border-radius:50%;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none}.fork button{display:block;width:125px;height:70px;background:#8dbbff}#stop{background:#bd2435;color:white;width:98%}pre{white-space:pre-wrap;max-height:180px;overflow:auto;font-size:13px}small{color:#d2dced}</style><h1>SPIKE Control <small>v3 BLE</small></h1><section><button id="connect">ᛒ Conectar Bluetooth</button><button id="disconnect" disabled>Desconectar</button><p id="status">Desconectado</p><label>Slot livre no hub <select id="slot"></select></label><button id="install" disabled>Preparar controle</button><button id="arm" disabled>Habilitar movimento</button><p><small>Preparar grava um programa comum no slot escolhido, substituindo qualquer programa que já exista nele. Não altera firmware.</small></p></section><section id="settings"><div id="ports"></div><label>Locomoção <output id="speedval">30</output>%</label><input id="speed" type="range" min="10" max="60" value="30"><label>Garfo <output id="liftval">20</output>%</label><input id="lift" type="range" min="10" max="40" value="20"><label><input type="checkbox" id="gamepad"> Controle físico (analógico esquerdo, Y/triângulo e A/X)</label></section><section><div class="controls"><div id="pad" aria-label="Joystick"><div id="knob"></div></div><div class="fork"><button data-f="1">▲ Subir</button><button data-f="-1">▼ Descer</button></div></div><p id="values">0 / 0 / 0</p><button id="stop">■ PARAR E DESABILITAR</button><p><small>Teclado: setas/WASD, Q/E. ESC para parar. Teste com rodas suspensas; desligue o hub em caso de falha.</small></p></section><section><b>Diagnóstico</b><pre id="log">Pronto.</pre></section><script>
+const $=id=>document.getElementById(id),svc='0000fd02-0000-1000-8000-00805f9b34fb',enc=new TextEncoder(),dec=new TextDecoder();let device,rx,packet=20,chunk=128,pending,low=[],high=[],priority=false,ready=false,armed=false,busy=false,slotUsed=null,xy=[0,0],fork=0,pid=null,fid=null,keys=new Set(),lastAck=0,waitAck=false;
+const log=s=>{$('log').textContent+='\n'+s;$('log').scrollTop=$('log').scrollHeight};const connected=()=>!!device?.gatt.connected;const status=s=>$('status').textContent=s;const cat=(...a)=>Uint8Array.from(a.flatMap(x=>Array.from(x)));const le=(n,len)=>Uint8Array.from({length:len},(_,i)=>(n>>>(8*i))&255);
+function pack(data){let out=[255],at=0,n=1;for(let b of data){if(b>2){out.push(b);n++}if(b<=2||n>84){if(b<=2)out[at]=b*84+n+2;at=out.length;out.push(255);n=1}}out[at]=n+2;return Uint8Array.from([...out.map(b=>b^3),2])}
+function decode(a){let out=[],i=0;a=a.map(b=>b^3);while(i<a.length){let c=a[i++],n=c===255?84:((c-3)%84||((c>3)?84:0)),d=c===255?null:Math.floor((c-4)/84);if(c===3){n=0;d=0}if(c===87||c===171){n=0;d=(c-3)/84}if(c<3||i+n>a.length)throw Error('Quadro inválido');out.push(...a.slice(i,i+n));i+=n;if(i<a.length&&d!==null)out.push(d)}return Uint8Array.from(out)}
+// Correct decoder using block length including code byte.
+function unpack(a){a=a.map(b=>b^3);let o=[],i=0;while(i<a.length){let c=a[i++],v=null,n=84;if(c!==255){let q=c-2;v=Math.floor((q-1)/84);n=(q-1)%84}if(c<3||i+n>a.length)throw Error('Quadro inválido');o.push(...a.slice(i,i+n));i+=n;if(i<a.length&&v!==null)o.push(v)}return Uint8Array.from(o)}
+function crc(data,seed=0){let c=(seed^0xffffffff)>>>0;for(let i=0;i<Math.ceil(data.length/4)*4;i++){c^=data[i]||0;for(let j=0;j<8;j++)c=(c>>>1)^((c&1)?0xedb88320:0)}return (c^0xffffffff)>>>0}
+function frame(a){if(!a.length)return;try{let b=unpack(a);if(pending?.id===b[0]){let p=pending;pending=null;clearTimeout(p.timer);p.resolve(b)}if(b[0]===0x32){let s=dec.decode(b.slice(3));if(s==='RC_READY'){ready=true;log('Programa pronto no hub');status('Hub pronto. Habilite o movimento.');buttons()}else if(s==='OK'){lastAck=performance.now();waitAck=false}else if(s.startsWith('ERR')){log(s);disarm()}}if(b[0]===0x21)log('Hub: '+dec.decode(b.slice(1)).replace(/\0/g,''));if(b[0]===0x20&&b[1]===1){ready=false;disarm();buttons()}}catch(e){log(e.message)}}
+function notify(e){let v=e.target.value;for(let i=0;i<v.byteLength;i++){let b=v.getUint8(i);if(b===1){high=[];priority=true}else if(b===2){if(priority){frame(high);high=[];priority=false}else{frame(low);low=[]}}else(priority?high:low).push(b)}}
+async function send(data){let f=pack(data);for(let i=0;i<f.length;i+=packet)await rx.writeValueWithoutResponse(f.slice(i,i+packet))}
+function req(data,id){if(pending)throw Error('Solicitação pendente');return new Promise((resolve,reject)=>{let p={id,resolve,reject};p.timer=setTimeout(()=>{if(pending===p)pending=null;reject(Error('Sem resposta 0x'+id.toString(16)))},6000);pending=p;send(data).catch(e=>{if(pending===p){pending=null;clearTimeout(p.timer);reject(e)}})})}
+async function ack(data,id){let b=await req(data,id);if(b[1]!==0)throw Error('Hub recusou 0x'+id.toString(16));return b}
+function buttons(){$('connect').disabled=connected()||busy;$('disconnect').disabled=!connected()||busy;$('install').disabled=!connected()||busy||ready;$('arm').disabled=!ready||armed||busy;$('slot').disabled=busy||ready;for(const e of document.querySelectorAll('#ports select,#ports input'))e.disabled=armed||busy}
+function reset(){ready=false;armed=false;busy=false;slotUsed=null;waitAck=false;clearInput();if(pending){clearTimeout(pending.timer);pending.reject(Error('Desconectado'));pending=null}buttons();status('Desconectado')}
+$('connect').onclick=async()=>{busy=true;buttons();try{device=await navigator.bluetooth.requestDevice({filters:[{services:[svc]}]});device.addEventListener('gattserverdisconnected',()=>{reset();log('Bluetooth desconectado')},{once:true});let s=await (await device.gatt.connect()).getPrimaryService(svc);rx=await s.getCharacteristic(svc.replace('0000-1000','0001-1000'));let tx=await s.getCharacteristic(svc.replace('0000-1000','0002-1000'));low=[];high=[];priority=false;tx.addEventListener('characteristicvaluechanged',notify);await tx.startNotifications();let b=await req([0],1);let v=new DataView(b.buffer);packet=Math.max(1,v.getUint16(9,true));chunk=Math.min(256,v.getUint16(13,true));if(chunk<4)throw Error('Limite de chunk inválido');chunk-=chunk%4;log('Firmware '+b[5]+'.'+b[6]+'.'+v.getUint16(7,true)+'; pacote '+packet+'; chunk '+chunk);status('Bluetooth conectado. Escolha slot livre.')}catch(e){log(e.message);if(connected())device.gatt.disconnect()}finally{busy=false;buttons()}};
+const program=`import hub, motor, time, runloop
+from hub import port
+T=hub.config['module_tunnel']
+ports=(port.A,port.B,port.C,port.D,port.E,port.F)
+last=time.ticks_ms()
+active=[]
+cmd=None
+def receive(data):
+    global cmd
+    cmd=bytes(data)
+def stop():
+    global active
+    for p in active:
+        try:
+            motor.stop(p,stop=motor.BRAKE)
+        except Exception:
+            pass
+    active=[]
+async def main():
+    global cmd,last,active
+    T.callback(receive)
+    T.send(b'RC_READY')
+    try:
+        while True:
+            if cmd is not None:
+                data=cmd
+                cmd=None
+                try:
+                    parts=data.decode().split(',')
+                    if len(parts)!=6:
+                        raise ValueError('command')
+                    pp=[ports[int(parts[i])] for i in (0,2,4)]
+                    vv=[max(-600,min(600,int(parts[i]))) for i in (1,3,5)]
+                    if len(set(pp))!=3:
+                        raise ValueError('ports')
+                    for p in active:
+                        if p not in pp:
+                            motor.stop(p,stop=motor.BRAKE)
+                    active=pp
+                    for p,v in zip(pp,vv):
+                        if v:
+                            motor.run(p,v)
+                        else:
+                            motor.stop(p,stop=motor.BRAKE)
+                    last=time.ticks_ms()
+                    T.send(b'OK')
+                except Exception as e:
+                    stop()
+                    print(e)
+                    T.send(b'ERR_MOTOR')
+            if active and time.ticks_diff(time.ticks_ms(),last)>350:
+                stop()
+            await runloop.sleep_ms(20)
+    finally:
+        stop()
+runloop.run(main())
+`;
+$('install').onclick=async()=>{let slot=+$('slot').value;if(!confirm('Confirma que o slot '+slot+' está livre? O programa existente nesse slot será substituído.'))return;busy=true;buttons();try{let b=await req([0x46,slot],0x47);log('Limpeza slot '+slot+': '+b[1]);let data=enc.encode(program);await ack(cat([12],enc.encode('program.py\0'),[slot],le(crc(data),4)),13);let seed=0;for(let i=0;i<data.length;i+=chunk){let c=data.slice(i,i+chunk);seed=crc(c,seed);await ack(cat([16],le(seed,4),le(c.length,2),c),17);log('Enviado '+Math.min(i+chunk,data.length)+'/'+data.length)}slotUsed=slot;await ack([30,0,slot],31);log('Programa iniciado; aguardando RC_READY');setTimeout(()=>{if(!ready&&connected())log('Sem RC_READY: verifique mensagem do hub acima.')},5000)}catch(e){log('Erro: '+e.message)}finally{busy=false;buttons()}};
+for(let i=0;i<20;i++)$('slot').add(new Option(i,i));$('slot').value='19';let cfg=[0,1,2];['Esquerdo','Direito','Garfo'].forEach((r,i)=>{$('ports').insertAdjacentHTML('beforeend',`<label>${r} <select id="p${i}">${[...'ABCDEF'].map((p,n)=>`<option value="${n}">${p}</option>`).join('')}</select></label><label><input id="i${i}" type="checkbox"> Inverter</label><br>`);$('p'+i).value=i;$('i'+i).checked=i===1});for(let id of ['speed','lift'])$(id).oninput=()=>$(id+'val').value=$(id).value;
+function clearInput(){xy=[0,0];fork=0;pid=fid=null;keys.clear();paint()}function paint(){$('knob').style.left=(50+xy[0]*32)+'%';$('knob').style.top=(50-xy[1]*32)+'%'}function disarm(){armed=false;clearInput();$('values').textContent='0 / 0 / 0';buttons()}$('stop').onclick=disarm;$('arm').onclick=()=>{if(!ready)return;if(new Set([0,1,2].map(i=>$('p'+i).value)).size!==3){alert('Escolha três portas diferentes');return}clearInput();armed=true;lastAck=performance.now();buttons()};$('gamepad').onchange=disarm;
+$('disconnect').onclick=async()=>{disarm();busy=true;buttons();try{while(sending)await new Promise(r=>setTimeout(r,30));if(slotUsed!==null)await ack([30,1,slotUsed],31)}catch(e){log(e.message)}finally{if(connected())device.gatt.disconnect();reset()}};
+function move(e){let r=$('pad').getBoundingClientRect(),x=(e.clientX-r.left-r.width/2)/(r.width*.35),y=-(e.clientY-r.top-r.height/2)/(r.height*.35),d=Math.max(1,Math.hypot(x,y));xy=[x/d,y/d];paint()}$('pad').onpointerdown=e=>{if(!armed||$('gamepad').checked)return;pid=e.pointerId;e.currentTarget.setPointerCapture(pid);move(e)};$('pad').onpointermove=e=>{if(pid===e.pointerId)move(e)};for(let ev of ['pointerup','pointercancel','lostpointercapture'])$('pad').addEventListener(ev,e=>{if(pid===e.pointerId){pid=null;xy=[0,0];paint()}});for(let b of document.querySelectorAll('[data-f]')){b.onpointerdown=e=>{if(!armed||$('gamepad').checked)return;fid=e.pointerId;b.setPointerCapture(fid);fork=+b.dataset.f};for(let ev of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(ev,e=>{if(fid===e.pointerId){fid=null;fork=0}})}
+const allowed=['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright','q','e'];addEventListener('keydown',e=>{let k=e.key.toLowerCase();if(k==='escape')disarm();if(armed&&allowed.includes(k)&&!/INPUT|SELECT/.test(e.target.tagName)){e.preventDefault();keys.add(k)}});addEventListener('keyup',e=>keys.delete(e.key.toLowerCase()));addEventListener('blur',disarm);document.addEventListener('visibilitychange',()=>{if(document.hidden)disarm()});addEventListener('gamepaddisconnected',disarm);const has=(...a)=>a.some(k=>keys.has(k)),dz=v=>Math.abs(v)<.15?0:v;let sending=false;
+setInterval(async()=>{if(!ready||!connected()||busy||sending)return;if(waitAck){if(performance.now()-lastAck>450){disarm();waitAck=false;log('Sem confirmação do hub; controle desabilitado')}else return}let x=0,y=0,f=0;if(armed){[x,y]=xy;f=fork;if($('gamepad').checked){let g=Array.from(navigator.getGamepads?.()||[]).find(Boolean);if(!g){disarm();return}x=dz(g.axes[0]||0);y=-dz(g.axes[1]||0);f=Number(!!g.buttons[3]?.pressed)-Number(!!g.buttons[0]?.pressed)}else if(keys.size){x=Number(has('d','arrowright'))-Number(has('a','arrowleft'));y=Number(has('w','arrowup'))-Number(has('s','arrowdown'));f=Number(has('q'))-Number(has('e'))}}let d=Math.max(1,Math.abs(y+x),Math.abs(y-x));let v=[(y+x)/d*+$('speed').value*10,(y-x)/d*+$('speed').value*10,f*+$('lift').value*10].map((n,i)=>Math.round(n*($('i'+i).checked?-1:1)));$('values').textContent=v.join(' / ');let payload=enc.encode(v.map((n,i)=>$('p'+i).value+','+n).join(','));sending=true;waitAck=true;lastAck=performance.now();try{await send(cat([50],le(payload.length,2),payload))}catch(e){disarm();waitAck=false;log(e.message)}finally{sending=false}},100);buttons();
+</script></html>
